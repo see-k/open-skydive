@@ -290,7 +290,17 @@ impl TextWalk {
 /// scrolled out of a list or page is left out, and so are controls without
 /// a name, except text boxes. A text box's content is never read. The
 /// second value is true when something may be missing.
-pub fn window_controls<T: Tree>(t: &T, cap: usize, budget: Duration) -> (Vec<(Element, T::Node)>, bool) {
+///
+/// `all` also takes what is scrolled out of sight (it can be pressed without
+/// being seen), and with `name` only the controls that have it in theirs.
+pub fn window_controls<T: Tree>(
+    t: &T,
+    cap: usize,
+    budget: Duration,
+    all: bool,
+    name: Option<&str>,
+) -> (Vec<(Element, T::Node)>, bool) {
+    let name = name.map(str::to_lowercase);
     let deadline = Instant::now() + budget;
     let Some(win) = t.front_window() else { return (Vec::new(), false) };
     let Some(bounds) = t.frame(&win).filter(|f| f.2 > 0.0 && f.3 > 0.0) else { return (Vec::new(), false) };
@@ -310,7 +320,7 @@ pub fn window_controls<T: Tree>(t: &T, cap: usize, budget: Duration) -> (Vec<(El
         let frame = t.frame(&n).filter(|f| f.2 > 0.0 && f.3 > 0.0);
         let mut inner = clip;
         if let Some(f) = frame {
-            let Some(shown) = overlap(f, clip) else { continue };
+            let Some(shown) = overlap(f, clip).or(all.then_some(clip)) else { continue };
             if matches!(role.as_str(), "AXScrollArea" | "AXWebArea") {
                 inner = shown;
             }
@@ -326,7 +336,10 @@ pub fn window_controls<T: Tree>(t: &T, cap: usize, budget: Duration) -> (Vec<(El
         let e = Element { role, label, frame };
         let (x, y) = e.center();
         let visible = x >= clip.0 && x <= clip.0 + clip.2 && y >= clip.1 && y <= clip.1 + clip.3;
-        if !visible || hidden_helper(&e.label) || (e.label.is_empty() && !takes_text(&e.role)) {
+        if name.as_ref().is_some_and(|n| !e.label.to_lowercase().contains(n)) {
+            continue;
+        }
+        if !(visible || all) || hidden_helper(&e.label) || (e.label.is_empty() && !takes_text(&e.role)) {
             continue;
         }
         // A cell repeats the name of the row it fills.
@@ -658,11 +671,14 @@ mod tests {
         nodes[6].children = vec![7];
         let t = FakeTree { nodes, window: None, front: Some(0), focused: None, pressed: RefCell::new(Vec::new()) };
         let long = Duration::from_secs(5);
-        let (got, cut) = window_controls(&t, 50, long);
+        let (got, cut) = window_controls(&t, 50, long, false, None);
         let names: Vec<_> = got.iter().map(|(e, _)| (e.role.as_str(), e.label.as_str())).collect();
         assert_eq!(names, [("AXButton", "Save"), ("AXTextField", ""), ("AXRow", "Invoice 1")]);
         assert!(!cut);
-        let (got, cut) = window_controls(&t, 1, long);
+        // A helper presses without seeing, and can look for a name.
+        let (got, _) = window_controls(&t, 50, long, true, Some("invoice"));
+        assert_eq!(got.iter().map(|(e, _)| e.label.as_str()).collect::<Vec<_>>(), ["Invoice 1", "Invoice 2"]);
+        let (got, cut) = window_controls(&t, 1, long, false, None);
         assert_eq!((got.len(), cut), (1, true), "a cut list says so");
     }
 

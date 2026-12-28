@@ -677,6 +677,7 @@ impl Agent {
         self.replied = false;
 
         let outcome = self.turns(&cfg, started);
+        crate::helpers::stop_all(&self.shared);
         if let Err(e) = outcome {
             self.shared.push_feed(FeedKind::Error, format!("{e:#}"));
             self.log("error", &format!("{e:#}"));
@@ -781,6 +782,9 @@ impl Agent {
                     parts.push(Part::Image(f.base64()));
                 }
             }
+            if let Some(r) = crate::helpers::report(&self.shared) {
+                parts.push(Part::Text(r));
+            }
             if let Some(list) = self.controls_on_screen(cfg) {
                 parts.push(Part::Text(list));
             }
@@ -792,6 +796,9 @@ impl Agent {
             system.push_str(&extensions_prompt(&active_skills, false));
             let mut specs = tools::specs();
             specs.extend(extension_specs(&active_skills));
+            if crate::helpers::available(cfg) {
+                specs.extend(crate::helpers::specs());
+            }
             self.shared.set_status(Status::Thinking);
 
             let streamed = self.stream_turn(&brain_cfg, &system, &specs, None);
@@ -856,6 +863,12 @@ impl Agent {
                 continue;
             }
             let mut more_from_user = !self.pending.is_empty();
+            // An answer without an action ends the task, and the helpers with
+            // it: let them finish first.
+            if after == After::Continue && executed.is_empty() && !turn.aborted && crate::helpers::any_working(&self.shared) {
+                nudge = Some("Your helpers are still working. Call wait_for_helpers, then finish the task.");
+                continue;
+            }
             let ending = matches!(after, After::Finish | After::WaitUser)
                 || (after == After::Continue && executed.is_empty() && !turn.aborted);
             if ending && !more_from_user {
@@ -1208,12 +1221,12 @@ fn controls_text(listed: &[(&ax::Element, (f64, f64))], cut: bool) -> Option<Str
     Some(s)
 }
 
-/// Take the control lists out of the history: a place from an earlier turn
-/// is a wrong place to click.
+/// Take the control lists and helper reports out of the history: a place
+/// from an earlier turn is a wrong place to click.
 fn forget_controls(history: &mut [Message]) {
     for m in history {
         if let Message::User(parts) = m {
-            parts.retain(|p| !matches!(p, Part::Text(t) if t.starts_with(CONTROLS_HEAD)));
+            parts.retain(|p| !matches!(p, Part::Text(t) if t.starts_with(CONTROLS_HEAD) || t.starts_with(crate::helpers::REPORT_HEAD)));
         }
     }
 }
@@ -1607,7 +1620,43 @@ impl Agent {
         Some(ToolCall { id: call.id.clone(), name: skills::TOOL.into(), args })
     }
 
-    /// Run a skill or MCP tool call. `None` when the call is neither.
+    /// Run `start_helper` or `wait_for_helpers`. `None` when it is neither.
+    fn execute_helper_tool(&mut self, call: &ToolCall) -> Option<(String, After)> {
+        let cfg = self.cfg();
+        if !matches!(call.name.as_str(), crate::helpers::START | crate::helpers::WAIT)
+            || !crate::helpers::available(&cfg)
+            || self.shared.live.load(Ordering::SeqCst)
+        {
+            return None;
+        }
+        self.log("action", &format!("{} {}", call.name, call.args));
+        if call.name == crate::helpers::START {
+            let mut model = cfg.active_model().clone();
+            if self.force_hermes {
+                model.tool_protocol = ToolProtocol::Hermes;
+            }
+            return Some((crate::helpers::start(&self.shared, &model, &call.args), After::Continue));
+        }
+        self.shared.set_status(Status::Acting("Waiting for the helpers".into()));
+        let secs = call.args.get("seconds").and_then(|v| v.as_f64()).unwrap_or(60.0).clamp(1.0, 120.0);
+        let until = Instant::now() + Duration::from_secs_f64(secs);
+        while crate::helpers::any_working(&self.shared) && Instant::now() < until {
+            self.drain_commands();
+            if self.shared.stop_requested() || self.shared.takeover.load(Ordering::SeqCst) {
+                return Some(("interrupted by the user".into(), After::Interrupt));
+            }
+            if !self.pending.is_empty() {
+                break; // the user said something: hear it first
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.shared.set_status(Status::Thinking);
+        let said = crate::helpers::report(&self.shared).unwrap_or_else(|| "you have no helpers".into());
+        self.log("helpers", &said);
+        Some((said, After::Continue))
+    }
+
+    /// Run a skill, helper or MCP tool call. `None` when it is none of them.
     fn execute_extension(&mut self, call: &ToolCall) -> Option<(String, After)> {
         let meant = self.skill_called_as_tool(call);
         let call = meant.as_ref().unwrap_or(call);
@@ -1624,6 +1673,9 @@ impl Agent {
                 Ok(text) => (text, After::Continue),
                 Err(e) => (format!("error: {e:#}"), After::Continue),
             });
+        }
+        if let Some(r) = self.execute_helper_tool(call) {
+            return Some(r);
         }
         let tool = mcp::Hub::global().find(&call.name)?;
         let desc = format!("Using {}: {}", tool.server, tool.name.replace('_', " "));
@@ -2570,6 +2622,9 @@ impl Agent {
                 self.log("remember", note);
                 ok(&said)
             }
+            Action::AskUser { .. } | Action::Done { .. } if crate::helpers::any_working(&self.shared) => {
+                ok("not yet: your helpers are still working, and this would stop them. Call wait_for_helpers first.")
+            }
             Action::AskUser { question } => {
                 self.reply(question);
                 Ok(("asked; waiting for the user's answer".into(), After::WaitUser))
@@ -3175,7 +3230,7 @@ fn chat_system_prompt(active_skills: &[skills::Skill]) -> String {
 }
 
 /// Tool specs for skills and connected MCP servers (not the computer tools).
-fn extension_specs(active_skills: &[skills::Skill]) -> Vec<ToolSpec> {
+pub(crate) fn extension_specs(active_skills: &[skills::Skill]) -> Vec<ToolSpec> {
     let mut specs = Vec::new();
     if !active_skills.is_empty() {
         specs.push(skills::tool_spec());
@@ -3200,7 +3255,7 @@ fn extension_specs(active_skills: &[skills::Skill]) -> Vec<ToolSpec> {
 /// it sensitive, or when a tool the server calls destructive has a name
 /// that says so. (Some servers, Playwright's for one, flag every non-read
 /// tool as destructive, including navigating and clicking.)
-fn mcp_needs_review(tool: &mcp::McpTool, args: &serde_json::Value) -> bool {
+pub(crate) fn mcp_needs_review(tool: &mcp::McpTool, args: &serde_json::Value) -> bool {
     const RISKY: &[&str] = &[
         "delete", "remove", "trash", "erase", "drop", "destroy", "purge", "wipe", "overwrite", "write", "send",
         "post", "publish", "pay", "purchase", "buy", "order", "transfer", "share", "merge", "push", "deploy",
@@ -3218,7 +3273,7 @@ fn mcp_needs_review(tool: &mcp::McpTool, args: &serde_json::Value) -> bool {
 }
 
 /// The call's arguments without the review fields we added to the schema.
-fn mcp_args(tool: &mcp::McpTool, args: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn mcp_args(tool: &mcp::McpTool, args: &serde_json::Value) -> serde_json::Value {
     let mut a = args.clone();
     if let Some(obj) = a.as_object_mut() {
         let declared = |k: &str| tool.schema.get("properties").and_then(|p| p.get(k)).is_some();

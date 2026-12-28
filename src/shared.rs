@@ -218,6 +218,8 @@ pub struct Shared {
     pub agent_y: AtomicI32,
     /// Whether the agent cursor glyph should be drawn.
     pub agent_cursor_visible: AtomicBool,
+    /// Helper agents of the running task, each with its own cursor.
+    pub helpers: Mutex<Vec<crate::helpers::Helper>>,
     pub egui_ctx: Mutex<Option<egui::Context>>,
     /// `--demo`: scripted UI, the watcher must not treat it as a session.
     pub demo: AtomicBool,
@@ -249,6 +251,7 @@ impl Shared {
             agent_x: AtomicI32::new(0),
             agent_y: AtomicI32::new(0),
             agent_cursor_visible: AtomicBool::new(false),
+            helpers: Mutex::new(Vec::new()),
             egui_ctx: Mutex::new(None),
             demo: AtomicBool::new(false),
         })

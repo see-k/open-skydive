@@ -21,6 +21,8 @@ struct CGSize {
 const UTF8: u32 = 0x0800_0100;
 const AX_POINT: u32 = 1;
 const AX_SIZE: u32 = 2;
+const AX_RANGE: u32 = 4;
+const CF_SINT64: isize = 4;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -34,12 +36,15 @@ unsafe extern "C" {
     fn AXUIElementSetMessagingTimeout(e: CFTypeRef, secs: f32) -> i32;
     fn AXUIElementPerformAction(e: CFTypeRef, action: CFTypeRef) -> i32;
     fn AXUIElementCopyActionNames(e: CFTypeRef, out: *mut CFTypeRef) -> i32;
+    fn AXValueCreate(kind: u32, v: *const c_void) -> CFTypeRef;
     fn AXValueGetValue(v: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFBooleanTrue: CFTypeRef;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFNumberGetValue(n: CFTypeRef, kind: isize, out: *mut c_void) -> bool;
     fn CFRelease(r: CFTypeRef);
     fn CFRetain(r: CFTypeRef) -> CFTypeRef;
     fn CFGetTypeID(r: CFTypeRef) -> usize;
@@ -323,5 +328,125 @@ impl Tree for Mac {
 
     fn secure(&self, n: &Owned) -> bool {
         attr_string(n.0, "AXSubrole").as_deref() == Some("AXSecureTextField")
+    }
+}
+
+/// One app, also when it is behind others: as [`Mac`], but its front window
+/// is that app's own.
+pub struct App {
+    pid: i32,
+}
+
+impl App {
+    pub fn new(pid: i32) -> Self {
+        Self { pid }
+    }
+}
+
+impl Tree for App {
+    type Node = Owned;
+
+    fn hit(&self, _: f64, _: f64) -> Option<Owned> {
+        // What is at a point belongs to whichever app is on top there.
+        None
+    }
+    fn parent(&self, n: &Owned) -> Option<Owned> {
+        Mac.parent(n)
+    }
+    fn children(&self, n: &Owned) -> Vec<Owned> {
+        Mac.children(n)
+    }
+    fn role(&self, n: &Owned) -> String {
+        Mac.role(n)
+    }
+    fn frame(&self, n: &Owned) -> Option<(f64, f64, f64, f64)> {
+        Mac.frame(n)
+    }
+    fn label(&self, n: &Owned, role: &str) -> String {
+        Mac.label(n, role)
+    }
+    fn press(&self, n: &Owned) -> Result<(), &'static str> {
+        Mac.press(n)
+    }
+    fn window_at(&self, _: (f64, f64)) -> Option<Owned> {
+        None
+    }
+    fn front_window(&self) -> Option<Owned> {
+        if wake(self.pid) {
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        let app = Owned(unsafe { AXUIElementCreateApplication(self.pid) });
+        unsafe { AXUIElementSetMessagingTimeout(app.0, 1.0) };
+        attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow")).or_else(|| {
+            let windows = attr(app.0, "AXWindows")?;
+            if unsafe { CFGetTypeID(windows.0) != CFArrayGetTypeID() || CFArrayGetCount(windows.0) == 0 } {
+                return None;
+            }
+            Some(retained(unsafe { CFArrayGetValueAtIndex(windows.0, 0) }))
+        })
+    }
+    fn focused(&self) -> Option<Owned> {
+        None
+    }
+    fn value(&self, n: &Owned) -> Option<String> {
+        Mac.value(n)
+    }
+    fn secure(&self, n: &Owned) -> bool {
+        Mac.secure(n)
+    }
+}
+
+fn set(n: &Owned, name: &str, v: CFTypeRef) -> bool {
+    let key = cfstr(name);
+    !v.is_null() && unsafe { AXUIElementSetAttributeValue(n.0, key.0, v) } == 0
+}
+
+/// Select a list row, or the row a cell is in.
+pub fn select(n: &Owned) -> bool {
+    let yes = unsafe { kCFBooleanTrue };
+    set(n, "AXSelected", yes) || attr(n.0, "AXParent").is_some_and(|p| set(&p, "AXSelected", yes))
+}
+
+/// Put `text` in a one-line text box, in place of what is there.
+pub fn set_value(n: &Owned, text: &str) -> Result<(), String> {
+    if !set(n, "AXValue", cfstr(text).0) {
+        return Err("the app doesn't let it be filled this way".into());
+    }
+    // Some apps say yes and do nothing.
+    std::thread::sleep(Duration::from_millis(50));
+    match attr(n.0, "AXValue").and_then(|v| string_of(v.0)) {
+        Some(now) if now.trim() == text.trim() => Ok(()),
+        _ => Err("the app took the text but doesn't show it; check with read_text".into()),
+    }
+}
+
+fn length(n: &Owned) -> Option<i64> {
+    let v = attr(n.0, "AXNumberOfCharacters")?;
+    let mut out = 0i64;
+    let ok = unsafe { CFGetTypeID(v.0) == CFNumberGetTypeID() && CFNumberGetValue(v.0, CF_SINT64, &mut out as *mut i64 as *mut c_void) };
+    ok.then_some(out)
+}
+
+/// Add `text` at the end of a longer text. What is there is never replaced:
+/// it can be a whole document.
+pub fn append(n: &Owned, text: &str) -> Result<(), String> {
+    #[repr(C)]
+    struct Range {
+        at: isize,
+        len: isize,
+    }
+    let no = || "the app doesn't let text be added this way".to_string();
+    let before = length(n).ok_or_else(no)?;
+    let end = Range { at: before as isize, len: 0 };
+    let range = Owned(unsafe { AXValueCreate(AX_RANGE, &end as *const Range as *const c_void) });
+    // Without the caret at the end the text would land in the middle, or
+    // over a selection.
+    if !set(n, "AXSelectedTextRange", range.0) || !set(n, "AXSelectedText", cfstr(text).0) {
+        return Err(no());
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    match length(n) {
+        Some(now) if now > before || text.is_empty() => Ok(()),
+        _ => Err("the app took the text but doesn't show it; check with read_text".into()),
     }
 }

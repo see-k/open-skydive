@@ -141,7 +141,8 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             json!({
                 "status": format!("{:?}", shared.status()),
                 "working": shared.running.load(std::sync::atomic::Ordering::SeqCst),
-                "feed": feed
+                "feed": feed,
+                "helpers": crate::helpers::report(shared)
             })
         }
         "stop" => {

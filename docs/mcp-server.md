@@ -30,7 +30,7 @@ The answer says which case it is; poll `skydive_status` and try again when
 | Tool | What it does |
 |---|---|
 | `skydive_run_task` | Start a task (`text`), as if typed in the bar. Returns at once. |
-| `skydive_status` | Status (Idle, Thinking, Acting, Review…) and the latest 12 feed lines. |
+| `skydive_status` | Status (Idle, Thinking, Acting, Review…), the latest 12 feed lines, and what each [helper](helpers.md) is doing. |
 | `skydive_stop` | Stop the current task. |
 | `skydive_observe` | A screenshot of the main display (JPEG, 1280 wide). |
 | `skydive_find` | Where a labelled control is in the front window (Accessibility), in screen points. |
