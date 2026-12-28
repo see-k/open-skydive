@@ -1,7 +1,7 @@
 // Windows has no adapter yet (#121, step 2), so there only the tests use the core.
 #![cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 
-use super::{Element, actionable, label_score, pressable, same_frame, target_words};
+use super::{Element, actionable, hidden_helper, label_score, pressable, same_frame, takes_text, target_words};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -282,6 +282,80 @@ impl TextWalk {
         self.texts.push((frame, own));
         true
     }
+}
+
+/// The controls of the front window that can be seen, in tree order, at most
+/// `cap` of them, each with its node. Sent with every turn, so it stops
+/// after `budget`: a partial list now beats a full one late. What is
+/// scrolled out of a list or page is left out, and so are controls without
+/// a name, except text boxes. A text box's content is never read. The
+/// second value is true when something may be missing.
+///
+/// `all` also takes what is scrolled out of sight (it can be pressed without
+/// being seen), and with `name` only the controls that have it in theirs.
+pub fn window_controls<T: Tree>(
+    t: &T,
+    cap: usize,
+    budget: Duration,
+    all: bool,
+    name: Option<&str>,
+) -> (Vec<(Element, T::Node)>, bool) {
+    let name = name.map(str::to_lowercase);
+    let deadline = Instant::now() + budget;
+    let Some(win) = t.front_window() else { return (Vec::new(), false) };
+    let Some(bounds) = t.frame(&win).filter(|f| f.2 > 0.0 && f.3 > 0.0) else { return (Vec::new(), false) };
+    if matches!(t.role(&win).as_str(), "AXApplication" | "AXMenuBar") {
+        return (Vec::new(), false);
+    }
+    let mut out: Vec<(Element, T::Node)> = Vec::new();
+    // Each node with the part of the screen its parents leave visible.
+    let mut stack = vec![(win, bounds)];
+    let mut seen = 0;
+    while let Some((n, clip)) = stack.pop() {
+        seen += 1;
+        if seen > 4000 || out.len() >= cap || Instant::now() > deadline {
+            return (out, true);
+        }
+        let role = t.role(&n);
+        let frame = t.frame(&n).filter(|f| f.2 > 0.0 && f.3 > 0.0);
+        let mut inner = clip;
+        if let Some(f) = frame {
+            let Some(shown) = overlap(f, clip).or(all.then_some(clip)) else { continue };
+            if matches!(role.as_str(), "AXScrollArea" | "AXWebArea") {
+                inner = shown;
+            }
+        }
+        // Nothing inside these is a control of its own.
+        let leaf = pressable(&role) || takes_text(&role);
+        if !leaf {
+            let kids = t.children(&n);
+            stack.extend(kids.into_iter().rev().map(|k| (k, inner)));
+        }
+        let Some(frame) = frame.filter(|f| actionable(&role) && f.2 >= 4.0 && f.3 >= 4.0) else { continue };
+        let label = t.label(&n, &role).split_whitespace().collect::<Vec<_>>().join(" ");
+        let e = Element { role, label, frame };
+        let (x, y) = e.center();
+        let visible = x >= clip.0 && x <= clip.0 + clip.2 && y >= clip.1 && y <= clip.1 + clip.3;
+        if name.as_ref().is_some_and(|n| !e.label.to_lowercase().contains(n)) {
+            continue;
+        }
+        if !(visible || all) || hidden_helper(&e.label) || (e.label.is_empty() && !takes_text(&e.role)) {
+            continue;
+        }
+        // A cell repeats the name of the row it fills.
+        if out.iter().any(|(k, _)| k.label == e.label && k.contains((x, y))) {
+            continue;
+        }
+        out.push((e, n));
+    }
+    (out, false)
+}
+
+/// The part two frames share, if any.
+fn overlap(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> Option<(f64, f64, f64, f64)> {
+    let (x0, y0) = (a.0.max(b.0), a.1.max(b.1));
+    let (x1, y1) = ((a.0 + a.2).min(b.0 + b.2), (a.1 + a.3).min(b.1 + b.3));
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
 }
 
 /// The window under `at` (screen points), or the front app's.
@@ -573,6 +647,39 @@ mod tests {
         let t = FakeTree { nodes, window: Some(0), front: Some(1), focused: None, pressed: RefCell::new(Vec::new()) };
         let got = labelled_near(&t, (20.0, 20.0), 50.0, "Polish");
         assert_eq!(got, vec![el("AXButton", "Polish", (500.0, 500.0, 60.0, 20.0))]);
+    }
+
+    #[test]
+    fn window_controls_lists_what_can_be_seen_and_used() {
+        let mut nodes = vec![
+            mk("AXWindow", Some((0.0, 0.0, 800.0, 600.0)), "", None),
+            mk("AXButton", Some((10.0, 10.0, 60.0, 24.0)), "Save", Some(0)),
+            // No name: the model could not tell what it is.
+            mk("AXButton", Some((80.0, 10.0, 24.0, 24.0)), "", Some(0)),
+            mk("AXStaticText", Some((10.0, 50.0, 200.0, 20.0)), "Just text", Some(0)),
+            // A text box is listed without its content, and without a name.
+            mk("AXTextField", Some((10.0, 80.0, 200.0, 24.0)), "", Some(0)),
+            // A list that shows its first row; the second is scrolled out.
+            mk("AXScrollArea", Some((0.0, 200.0, 800.0, 100.0)), "", Some(0)),
+            mk("AXRow", Some((0.0, 200.0, 800.0, 40.0)), "Invoice  1", Some(5)),
+            mk("AXCell", Some((0.0, 200.0, 800.0, 40.0)), "Invoice 1", Some(6)),
+            mk("AXRow", Some((0.0, 400.0, 800.0, 40.0)), "Invoice 2", Some(5)),
+        ];
+        nodes[4].value = Some("my secret".into());
+        nodes[0].children = vec![1, 2, 3, 4, 5];
+        nodes[5].children = vec![6, 8];
+        nodes[6].children = vec![7];
+        let t = FakeTree { nodes, window: None, front: Some(0), focused: None, pressed: RefCell::new(Vec::new()) };
+        let long = Duration::from_secs(5);
+        let (got, cut) = window_controls(&t, 50, long, false, None);
+        let names: Vec<_> = got.iter().map(|(e, _)| (e.role.as_str(), e.label.as_str())).collect();
+        assert_eq!(names, [("AXButton", "Save"), ("AXTextField", ""), ("AXRow", "Invoice 1")]);
+        assert!(!cut);
+        // A helper presses without seeing, and can look for a name.
+        let (got, _) = window_controls(&t, 50, long, true, Some("invoice"));
+        assert_eq!(got.iter().map(|(e, _)| e.label.as_str()).collect::<Vec<_>>(), ["Invoice 1", "Invoice 2"]);
+        let (got, cut) = window_controls(&t, 1, long, false, None);
+        assert_eq!((got.len(), cut), (1, true), "a cut list says so");
     }
 
     #[test]

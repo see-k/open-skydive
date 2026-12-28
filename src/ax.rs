@@ -474,6 +474,150 @@ pub fn typed(focused: Option<(Element, Option<String>, bool)>, text: &str) -> Ty
 
 mod tree;
 
+/// The front window's visible controls, for the model to aim by. Read on a
+/// thread of its own and given up on after `limit`: an app that hangs must
+/// not hold up the turn. None when it took too long, or when an earlier
+/// read still hangs. The second value is true when some may be missing.
+pub fn window_controls(cap: usize, limit: std::time::Duration) -> Option<(Vec<Element>, bool)> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static READING: AtomicBool = AtomicBool::new(false);
+    struct Finished;
+    impl Drop for Finished {
+        fn drop(&mut self) {
+            READING.store(false, Ordering::SeqCst);
+        }
+    }
+    if !trusted() || READING.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    let finished = Finished;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("ax-controls".into())
+        .spawn(move || {
+            let _finished = finished;
+            let _ = tx.send(read_window_controls(cap));
+        })
+        .ok()?;
+    rx.recv_timeout(limit).ok()
+}
+
+/// The window of one app, for a helper that works in it in the background.
+#[cfg(target_os = "macos")]
+pub struct AppWindow {
+    app: mac::App,
+    found: Vec<(Element, mac::Owned)>,
+}
+
+#[cfg(target_os = "macos")]
+impl AppWindow {
+    pub fn new(pid: i32) -> Self {
+        Self { app: mac::App::new(pid), found: Vec::new() }
+    }
+
+    /// The control as it is now, if it is still the one that was listed.
+    fn same(&self, i: usize) -> Result<&(Element, mac::Owned), String> {
+        use tree::Tree;
+        let f = self.found.get(i).ok_or("there is no such control")?;
+        let role = self.app.role(&f.1);
+        if role != f.0.role || self.app.label(&f.1, &role) != f.0.label {
+            return Err("the window changed; use the next list".into());
+        }
+        Ok(f)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl crate::helpers::Surface for AppWindow {
+    fn look(&mut self, name: Option<&str>, cap: usize) -> bool {
+        let (found, cut) = tree::window_controls(&self.app, cap, std::time::Duration::from_millis(600), true, name);
+        self.found = found;
+        cut
+    }
+    fn controls(&self) -> Vec<Element> {
+        self.found.iter().map(|(e, _)| e.clone()).collect()
+    }
+    fn secure(&self, i: usize) -> bool {
+        use tree::Tree;
+        self.found.get(i).is_some_and(|(_, n)| self.app.secure(n))
+    }
+    fn press(&mut self, i: usize) -> Result<(), String> {
+        use tree::Tree;
+        let (e, n) = self.same(i)?;
+        if pressable(&e.role) {
+            return self.app.press(n).map_err(String::from);
+        }
+        if matches!(e.role.as_str(), "AXRow" | "AXCell") {
+            return mac::select(n).then_some(()).ok_or_else(|| "it can't be selected this way".into());
+        }
+        Err("it can't be pressed; fill it if it is a text box".into())
+    }
+    fn fill(&mut self, i: usize, text: &str) -> Result<(), String> {
+        let (e, n) = self.same(i)?;
+        match e.role.as_str() {
+            "AXTextArea" => mac::append(n, text),
+            r if takes_text(r) => mac::set_value(n, text),
+            _ => Err("it is not a text box".into()),
+        }
+    }
+    fn text(&self, max_chars: usize) -> (String, bool) {
+        tree::window_text(&self.app, max_chars)
+    }
+}
+
+/// Helpers are macOS only so far: elsewhere there is nothing to work on.
+#[cfg(not(target_os = "macos"))]
+pub struct AppWindow;
+
+#[cfg(not(target_os = "macos"))]
+impl AppWindow {
+    pub fn new(_: i32) -> Self {
+        Self
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl crate::helpers::Surface for AppWindow {
+    fn look(&mut self, _: Option<&str>, _: usize) -> bool {
+        false
+    }
+    fn controls(&self) -> Vec<Element> {
+        Vec::new()
+    }
+    fn secure(&self, _: usize) -> bool {
+        false
+    }
+    fn press(&mut self, _: usize) -> Result<(), String> {
+        Err("not supported on this platform".into())
+    }
+    fn fill(&mut self, _: usize, _: &str) -> Result<(), String> {
+        Err("not supported on this platform".into())
+    }
+    fn text(&self, _: usize) -> (String, bool) {
+        (String::new(), false)
+    }
+}
+
+/// How long the walk itself may take.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const CONTROLS_BUDGET: std::time::Duration = std::time::Duration::from_millis(150);
+
+#[cfg(target_os = "macos")]
+fn read_window_controls(cap: usize) -> (Vec<Element>, bool) {
+    let (found, cut) = tree::window_controls(&mac::Mac, cap, CONTROLS_BUDGET, false, None);
+    (found.into_iter().map(|(e, _)| e).collect(), cut)
+}
+#[cfg(target_os = "linux")]
+fn read_window_controls(cap: usize) -> (Vec<Element>, bool) {
+    let Some(l) = linux::Linux::new() else { return (Vec::new(), false) };
+    let (found, cut) = tree::window_controls(&l, cap, CONTROLS_BUDGET, false, None);
+    (found.into_iter().map(|(e, _)| e).collect(), cut)
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn read_window_controls(_: usize) -> (Vec<Element>, bool) {
+    (Vec::new(), false)
+}
+
 #[cfg(target_os = "macos")]
 mod mac;
 

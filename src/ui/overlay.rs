@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 pub struct OverlayState {
     /// Smoothed agent cursor position (screen points).
     cursor: Option<Pos2>,
+    /// The same for each helper, by its number.
+    helpers: std::collections::HashMap<u32, Pos2>,
     started: Instant,
 }
 
@@ -19,6 +21,7 @@ impl Default for OverlayState {
     fn default() -> Self {
         Self {
             cursor: None,
+            helpers: Default::default(),
             started: Instant::now(),
         }
     }
@@ -204,7 +207,22 @@ pub fn paint(p: &Painter, origin: Pos2, screen: Vec2, shared: &Shared, st: &mut 
     let _ = y;
     drop(ui);
 
-    // 6. The agent cursor, following the real one with a little lag.
+    // 6. The helpers' cursors, each in its own colour with its app's name.
+    let helpers = shared.helpers.lock().clone();
+    st.helpers.retain(|id, _| helpers.iter().any(|h| h.id == *id && h.working()));
+    for h in helpers.iter().filter(|h| running && h.working()) {
+        let Some((x, y)) = h.at else { continue };
+        let target = to_local(x, y);
+        let cur = st.helpers.entry(h.id).or_insert(target);
+        *cur += (target - *cur) * 0.3;
+        let tint = HELPER_TINTS[h.id as usize % HELPER_TINTS.len()];
+        icons::pointer(p, *cur, 20.0, tint, Some(Stroke::new(2.0, Color32::WHITE)));
+        let small = Style { font: (style.font * 0.75).max(11.0), bg: tint, text: Color32::WHITE, ..style.clone() };
+        let label = clip_caption(&format!("{}: {}", h.app, h.doing), 60);
+        bubble(p, *cur + vec2(20.0, 18.0), &label, &small, 0.95, Align2::LEFT_TOP, 280.0);
+    }
+
+    // 7. The agent cursor, following the real one with a little lag.
     let visible = shared.agent_cursor_visible.load(Ordering::SeqCst) && running;
     if visible {
         let (ax, ay) = shared.agent_pos();
@@ -254,6 +272,9 @@ pub fn paint(p: &Painter, origin: Pos2, screen: Vec2, shared: &Shared, st: &mut 
         st.cursor = None;
     }
 }
+
+const HELPER_TINTS: [Color32; 3] =
+    [Color32::from_rgb(0xC0, 0x26, 0x8F), Color32::from_rgb(0x0F, 0x76, 0x6E), Color32::from_rgb(0xB4, 0x53, 0x09)];
 
 fn arrow(p: &Painter, from: Pos2, to: Pos2, stroke: Stroke) {
     let v = to - from;

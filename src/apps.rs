@@ -398,6 +398,59 @@ pub fn behind_us() -> Option<String> {
     None
 }
 
+/// The process and name of the app called `name`, opened behind the others
+/// if it isn't running yet.
+#[cfg(target_os = "macos")]
+pub fn running_in_background(name: &str, wait: Duration) -> Option<(i32, String)> {
+    if let Some(found) = regular_app(name) {
+        return Some(found);
+    }
+    let opened = std::process::Command::new("/usr/bin/open").args(["-g", "-a", name]).output().ok()?;
+    if !opened.status.success() {
+        return None;
+    }
+    let until = Instant::now() + wait;
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(found) = regular_app(name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn running_in_background(_: &str, _: Duration) -> Option<(i32, String)> {
+    None
+}
+
+/// A running app with windows and a Dock icon; the exact name wins.
+#[cfg(target_os = "macos")]
+fn regular_app(name: &str) -> Option<(i32, String)> {
+    use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
+    let apps = NSWorkspace::sharedWorkspace().runningApplications();
+    let mut best = None;
+    for i in 0..apps.count() {
+        let app = apps.objectAtIndex(i);
+        if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
+            continue;
+        }
+        let Some(n) = app.localizedName().map(|n| n.to_string()) else { continue };
+        let exact = n.eq_ignore_ascii_case(name);
+        if exact || (best.is_none() && same_app(&n, name)) {
+            // (The bindings leave this property out.)
+            let pid: i32 = unsafe { objc2::msg_send![&*app, processIdentifier] };
+            if pid > 0 {
+                best = Some((pid, n));
+            }
+        }
+        if exact {
+            break;
+        }
+    }
+    best
+}
+
 /// Ask a running app to come to the front. False if it isn't running or
 /// can't be activated.
 #[cfg(target_os = "macos")]

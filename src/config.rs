@@ -441,6 +441,13 @@ pub struct BehaviorConfig {
     /// before searching Accessibility. Off by default: it runs a read-only
     /// script in the visible tab.
     pub read_pages: bool,
+    /// Send the names and places of the front window's controls with each
+    /// turn (macOS and Linux), so the model aims by them and not only by
+    /// the picture.
+    pub list_controls: bool,
+    /// Let the agent start helpers that work in other apps at the same
+    /// time, each with its own cursor (macOS, experimental).
+    pub helpers: bool,
     /// Guide mode: show each step on screen (circle it, say it) and let
     /// the user do it; nothing is clicked, typed or opened.
     pub guide_mode: bool,
@@ -465,6 +472,8 @@ impl Default for BehaviorConfig {
             stay_awake: true,
             background_clicks: true,
             read_pages: false,
+            list_controls: true,
+            helpers: false,
             guide_mode: false,
             allow_other_apps: false,
         }

@@ -2096,10 +2096,10 @@ mod tests {
         let cfg = Config::default();
         let (live, _) = super::setup(&cfg, (1470, 956), (1280, 832), CoordinateSpace::Normalized1000);
         let chat = crate::agent::instructions(&cfg, (1470, 956), (1280, 832), CoordinateSpace::Image, false, false);
-        assert!(!live.contains("Begin each turn"), "a call must not announce each step");
+        assert!(!live.contains("Begin the task"), "a call must not announce each step");
         assert!(!live.contains("say briefly what you did"));
         assert!(live.contains("Don't narrate"));
-        assert!(chat.contains("Begin each turn"), "chat keeps its status line");
+        assert!(chat.contains("Begin the task with one short sentence"), "chat says once what it will do");
         for p in [&live, &chat] {
             assert!(!p.contains("   "), "stray spaces in the prompt");
         }
