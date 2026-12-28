@@ -3225,6 +3225,7 @@ dependencies = [
  "dispatch2",
  "eframe",
  "egui",
+ "egui-winit",
  "enigo",
  "env_logger",
  "evdev",

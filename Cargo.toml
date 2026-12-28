@@ -39,6 +39,8 @@ evdev = "0.13.2"
 zbus = "6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# System clipboard for copy and paste in text fields (eframe's "clipboard" feature is off).
+egui-winit = { version = "0.38.0", default-features = false, features = ["arboard", "bytemuck"] }
 block2 = "0.6"
 objc2-speech = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-avf-audio", "SFSpeechRecognizer", "SFSpeechRecognitionRequest", "SFSpeechRecognitionTask", "SFSpeechRecognitionResult", "SFTranscription", "SFSpeechRecognitionTaskHint"] }
 objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "AVAudioBuffer", "AVAudioFormat", "AVAudioTypes"] }
