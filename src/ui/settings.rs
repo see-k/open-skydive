@@ -659,6 +659,12 @@ impl SettingsPage {
                 );
             });
             row(ui, pal, "", |ui| {
+                ui.checkbox(&mut b.list_controls, "Tell the model which controls are on screen").on_hover_text(
+                    "Sends the names and places of the front window's buttons, links and fields with each \
+                     step, read through Accessibility. What is typed in a field is not sent this way.",
+                );
+            });
+            row(ui, pal, "", |ui| {
                 ui.checkbox(&mut b.read_pages, "Find buttons on web pages by reading the page").on_hover_text(
                     "Asks Chrome, Brave, Edge, Vivaldi or Safari where a button is: faster and exact. \
                      It only reads the visible tab. Also turn on \"Allow JavaScript from Apple Events\" \

@@ -252,6 +252,13 @@ impl LiveFeed {
     /// changing (two consecutive near-identical frames), or `timeout`.
     /// Returns as soon as possible, so a fast app means a fast agent.
     pub fn wait_settled(&self, after: Instant, timeout: Duration) -> Option<Frame> {
+        self.wait_settled_since(after, after, timeout)
+    }
+
+    /// As [`Self::wait_settled`], for an action that took a while: it began
+    /// at `began` and ended at `after`. A change captured in between is its
+    /// result, so it isn't waited for a second time.
+    pub fn wait_settled_since(&self, began: Instant, after: Instant, timeout: Duration) -> Option<Frame> {
         let deadline = Instant::now() + timeout;
         let mut b = self.buffers.lock();
         loop {
@@ -259,12 +266,12 @@ impl LiveFeed {
             if n >= 2 {
                 let last = &b.recent[n - 1];
                 let prev = &b.recent[n - 2];
-                // At least one real capture since `after`: re-stamped
+                // At least one real capture since `began`: re-stamped
                 // copies of the old screen are not a settled new one (a
                 // page that takes a second to react would look done).
                 if last.at > after
                     && prev.at > after
-                    && last.captured > after
+                    && last.captured > began
                     && last.difference(prev) < 1.5
                     && last.at.duration_since(after) > Duration::from_millis(120)
                 {
@@ -363,6 +370,7 @@ impl LiveFeed {
         let mut got_any = false;
         let started = Instant::now();
         let mut checked = Instant::now();
+        let quiet = still_after(fps);
         while self.wanted() {
             if checked.elapsed() > Duration::from_secs(2) {
                 checked = Instant::now();
@@ -373,7 +381,7 @@ impl LiveFeed {
                     return Ok(());
                 }
             }
-            match rx.recv_timeout(Duration::from_millis(300)) {
+            match rx.recv_timeout(quiet) {
                 Ok(frame) => {
                     if frame.hdr.is_some() || frame.raw.is_empty() {
                         continue;
@@ -714,6 +722,29 @@ pub mod private {
     }
 }
 
+/// How long the video stream must send nothing before the screen counts as
+/// still: one and a half frames (150 ms at 10 fps). A changing screen sends
+/// the next frame before that.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn still_after(fps: u32) -> Duration {
+    Duration::from_millis((1500 / fps.max(1) as u64).clamp(100, 300))
+}
+
+/// Drop the earlier frames that show the same as the newest: a blinking
+/// caret costs a whole picture and tells the model nothing.
+pub fn drop_lookalikes(frames: &mut Vec<Frame>) {
+    let Some(newest) = frames.last().cloned() else { return };
+    let last = frames.len() - 1;
+    let mut i = 0;
+    frames.retain(|f| {
+        i += 1;
+        i - 1 == last || f.difference(&newest) >= SAME_LOOK
+    });
+}
+
+/// Frames that differ by less than this look the same.
+const SAME_LOOK: f32 = 0.3;
+
 pub fn encode_frame(img: &RgbaImage, max_width: u32, quality: u8) -> Frame {
     let at = Instant::now();
     let scaled;
@@ -1026,6 +1057,53 @@ mod tests {
         let frame = feed.wait_settled(acted, Duration::from_millis(2500));
         t.join().unwrap();
         assert!(frame.expect("a frame").difference(&before) > 100.0, "waited for the new screen");
+    }
+
+    #[test]
+    fn a_change_seen_while_acting_is_not_waited_for_again() {
+        // The bug: typing is checked for 120 ms afterwards. The typed text
+        // was captured before that check ended, so the wait looked for one
+        // more change, which never came, and ran to its limit.
+        let feed = idle_feed();
+        let typed = encode_frame(&solid(96, 60, 200), 96, 70);
+        let began = Instant::now() - Duration::from_millis(400);
+        let ended = Instant::now();
+        let f2 = feed.clone();
+        let t = std::thread::spawn(move || {
+            for _ in 0..12 {
+                let mut f = typed.clone();
+                f.at = Instant::now();
+                f.captured = began + Duration::from_millis(100);
+                f2.buffers.lock().recent.push_back(f);
+                f2.new_frame.notify_all();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let frame = feed.wait_settled_since(began, ended, Duration::from_secs(5));
+        let took = ended.elapsed();
+        t.join().unwrap();
+        assert!(frame.is_some());
+        assert!(took < Duration::from_secs(2), "took {took:?}");
+    }
+
+    #[test]
+    fn lookalike_frames_are_dropped_and_the_newest_stays() {
+        let f = |v| encode_frame(&solid(96, 60, v), 96, 70);
+        let mut frames = vec![f(200), f(10), f(10)];
+        let newest = frames[2].jpeg.clone();
+        drop_lookalikes(&mut frames);
+        assert_eq!(frames.len(), 2, "the different one and the newest");
+        assert!(Arc::ptr_eq(&frames[1].jpeg, &newest));
+        let mut none = Vec::new();
+        drop_lookalikes(&mut none);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn the_screen_is_still_after_a_frame_and_a_half() {
+        assert_eq!(still_after(10), Duration::from_millis(150));
+        assert_eq!(still_after(60), Duration::from_millis(100));
+        assert_eq!(still_after(0), Duration::from_millis(300));
     }
 
     #[test]

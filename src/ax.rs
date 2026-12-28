@@ -474,6 +474,54 @@ pub fn typed(focused: Option<(Element, Option<String>, bool)>, text: &str) -> Ty
 
 mod tree;
 
+/// The front window's visible controls, for the model to aim by. Read on a
+/// thread of its own and given up on after `limit`: an app that hangs must
+/// not hold up the turn. None when it took too long, or when an earlier
+/// read still hangs. The second value is true when some may be missing.
+pub fn window_controls(cap: usize, limit: std::time::Duration) -> Option<(Vec<Element>, bool)> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static READING: AtomicBool = AtomicBool::new(false);
+    struct Finished;
+    impl Drop for Finished {
+        fn drop(&mut self) {
+            READING.store(false, Ordering::SeqCst);
+        }
+    }
+    if !trusted() || READING.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    let finished = Finished;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("ax-controls".into())
+        .spawn(move || {
+            let _finished = finished;
+            let _ = tx.send(read_window_controls(cap));
+        })
+        .ok()?;
+    rx.recv_timeout(limit).ok()
+}
+
+/// How long the walk itself may take.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const CONTROLS_BUDGET: std::time::Duration = std::time::Duration::from_millis(150);
+
+#[cfg(target_os = "macos")]
+fn read_window_controls(cap: usize) -> (Vec<Element>, bool) {
+    let (found, cut) = tree::window_controls(&mac::Mac, cap, CONTROLS_BUDGET);
+    (found.into_iter().map(|(e, _)| e).collect(), cut)
+}
+#[cfg(target_os = "linux")]
+fn read_window_controls(cap: usize) -> (Vec<Element>, bool) {
+    let Some(l) = linux::Linux::new() else { return (Vec::new(), false) };
+    let (found, cut) = tree::window_controls(&l, cap, CONTROLS_BUDGET);
+    (found.into_iter().map(|(e, _)| e).collect(), cut)
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn read_window_controls(_: usize) -> (Vec<Element>, bool) {
+    (Vec::new(), false)
+}
+
 #[cfg(target_os = "macos")]
 mod mac;
 
